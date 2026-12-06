@@ -1,0 +1,1 @@
+❯ in the pen drive i have mounted ,1. i want u to copy all the code files from documents/python_programmes into it . only transfer py files ,assignment pdfs graphs ,reports and all relevant informations only . dont transfer environments and py caches . make a txt file with all current environment specifications and versions to install on a new set up

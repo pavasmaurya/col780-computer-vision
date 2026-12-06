@@ -1,0 +1,1074 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[a4paper, margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{float}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{makecell}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.6em}
+
+\graphicspath{{../assets/}{./}}
+
+\title{}
+\author{}
+\date{}
+
+\begin{document}
+
+% ============== Title Page ==============
+\begin{titlepage}
+\thispagestyle{empty}
+\vspace*{2.5cm}
+\begin{center}
+{\LARGE \bfseries Assignment 4: Comparative Analysis of \\[0.25em]
+Object Detection Frameworks} \\[0.6em]
+{\large Single-Stage, Two-Stage, and Transformer-Based Models} \\[1.6em]
+
+{\normalsize COL7680 / JRL7680 / COL780} \\
+{\normalsize Introduction to Computer Vision} \\[2.0cm]
+
+\includegraphics[width=0.18\textwidth]{iitd_logo.png} \\[2.0cm]
+
+{\large \textbf{Prepared by}} \\[0.4em]
+{\normalsize Pavas Maurya} \\
+{\normalsize 2023EE10973} \\
+{\normalsize Indian Institute of Technology Delhi}
+\end{center}
+\end{titlepage}
+
+% ============== Contents ==============
+\tableofcontents
+\newpage
+
+% ============== Abstract ==============
+\section*{Abstract}
+\addcontentsline{toc}{section}{Abstract}
+
+This report presents a comprehensive empirical comparison of three families of object
+detectors --- a single-stage anchor-based detector (YOLOv8), a two-stage CNN
+detector with multi-scale feature aggregation (Faster R-CNN with FPN), and a
+transformer-based detector with deformable multi-scale attention (Deformable DETR) ---
+on the BIRDSAI long-wave thermal-infrared aerial surveillance dataset. All experiments
+restrict the label space to two semantic super-classes (\emph{Animals} and \emph{Humans})
+and adopt a unified evaluation protocol with mAP@IoU 0.5 reported jointly across
+three video-level scale buckets and the two classes.
+
+In \textbf{Task 1}, a YOLOv8-m model is trained end-to-end on the real BIRDSAI
+training split. The single-stage detector excels on large-scale animal detections but
+shows a steep performance drop on small-scale objects, particularly humans, exposing
+the structural limits of stride-anchored regression on tiny thermal targets.
+
+In \textbf{Task 2}, two Faster R-CNN + FPN variants are trained: one with the standard
+Cross-Entropy (CE) classification head, the other with Focal Loss (FL) defined as
+$\mathcal{L}_{FL}(p_t) = -\alpha_t (1-p_t)^{\gamma}\log(p_t)$. The Feature Pyramid
+Network is shown to roughly double the small-Animal mAP relative to YOLO,
+while CE outperforms FL overall --- the Region Proposal Network already removes
+most of the foreground-background imbalance that focal weighting is designed to address.
+
+In \textbf{Task 3}, the pretrained Deformable DETR (\texttt{SenseTime/deformable-detr})
+is first evaluated zero-shot, then fine-tuned with the AdamW optimiser and the standard
+DETR \texttt{SetCriterion} loss under three regimes: (i) all parameters trainable,
+(ii) decoder + heads only, (iii) encoder + heads only. We analyse how each regime
+re-allocates the deformable-attention sampling offsets and find that scale-specific
+fine-tuning regimes win different scale buckets --- decoder-only is best for small
+animals, encoder-only is best for large animals.
+
+In \textbf{Task 4} (bonus), a YOLOv8-m model is trained on synthetic BIRDSAI and
+evaluated on real BIRDSAI to quantify the domain gap, then a heavy
+domain-randomisation augmentation strategy is layered on the source side to bridge it.
+The adapted model improves the synthetic-to-real overall mAP by $+3.0$ absolute
+points (a $+71\%$ relative lift), driven almost entirely by the Animals super-class.
+
+The results are interpreted in the context of architectural inductive biases,
+fine-tuning budgets, and domain shift, and motivate concrete recommendations on
+when each detector family is the appropriate choice for thermal-IR aerial surveillance.
+
+\newpage
+
+% ============== Section: Evaluation Protocol ==============
+\section{Evaluation Protocol}
+
+A single evaluator (\texttt{common/eval\_utils.py}) is used across all four tasks so
+that the cross-task numbers below are directly comparable.
+
+\paragraph{Metric.} Mean Average Precision (mAP) at IoU threshold 0.5, computed on
+the BIRDSAI \texttt{TestReal} split (16 videos, 15{,}494 frames). Per-frame predictions
+are produced as required by the assignment --- videos are unrolled and each frame is
+treated as an independent image during evaluation.
+
+\paragraph{Class taxonomy.} The BIRDSAI \texttt{class} field is mapped as
+\texttt{class}=0 $\to$ \emph{Animals} and \texttt{class}=1 $\to$ \emph{Humans}.
+The fine-grained \texttt{species} field is not used.
+
+\paragraph{Scale categories (video-level).} For every test video we compute the mean
+bounding-box area over all of its annotated boxes and assign the entire video to one
+of three buckets:
+\[
+\text{small} : \bar{a} < 200\text{ px}^2, \quad
+\text{medium} : 200 \le \bar{a} \le 2000\text{ px}^2, \quad
+\text{large} : \bar{a} > 2000\text{ px}^2.
+\]
+All frames within a video inherit its bucket, matching \S 4 of the assignment brief.
+The eight reported cells are SA / MA / LA = small / medium / large \emph{Animals},
+SH / MH / LH = the same for \emph{Humans}, with two super-class roll-ups (Animals and
+Humans) and one Overall mean across the eight scale-class cells.
+
+\paragraph{Label hygiene.} Boxes annotated with \texttt{noise}=1 are retained
+(consistent with the BIRDSAI papers). Frames with zero annotations are kept as
+negatives --- they contribute no positives to mAP but they \emph{do} count when
+the model fires false-positive boxes.
+
+\paragraph{Speed metric.} FPS is measured as single-batch CUDA throughput on an
+RTX 4090 with mixed precision disabled (unless explicitly noted), averaged over
+the full test split.
+
+\newpage
+
+% ============== Task 1: YOLO ==============
+\section{Task 1: Single-Stage Detection using YOLO (15 marks)}
+
+The objective of this task is to develop an understanding of fast, real-time
+object detection and to analyse the trade-off between detection speed and accuracy
+using a single-stage detection framework. The experimental setting is
+\textbf{Real $\to$ Real}: training on \texttt{TrainReal}, evaluation on \texttt{TestReal}.
+
+\subsection{Architecture and Mathematical Formulation}
+
+YOLO \cite{redmon2016yolo} performs simultaneous classification and regression at
+each spatial location of a multi-stride feature pyramid. Let
+$\mathbf{F}_l \in \mathbb{R}^{H_l \times W_l \times C_l}$ denote the feature map at
+pyramid level $l$ (Ultralytics YOLOv8 uses three levels with strides 8, 16, 32).
+A shared head produces, per spatial cell, a class distribution
+$\hat{p} \in \mathbb{R}^{C}$ and a 4-dimensional box offset
+$\hat{\mathbf{t}} = (t_x, t_y, t_w, t_h)$ regressed via DFL
+(distribution focal loss). The overall training objective combines a CIoU
+regression term, a binary cross-entropy classification term, and the DFL term:
+\[
+\mathcal{L}_{\text{YOLO}} \;=\;
+\lambda_{\text{box}} \mathcal{L}_{\text{CIoU}}(\hat{\mathbf{b}}, \mathbf{b}^{*}) \;+\;
+\lambda_{\text{cls}} \mathcal{L}_{\text{BCE}}(\hat{p}, p^{*}) \;+\;
+\lambda_{\text{dfl}} \mathcal{L}_{\text{DFL}}(\hat{\mathbf{t}}, \mathbf{t}^{*}).
+\]
+The detector is single-stage (no proposal network), and post-processing relies on
+NMS over predictions whose objectness exceeds a confidence threshold.
+
+\subsection{Training Setup}
+
+The Ultralytics YOLOv8-m initialisation (\texttt{yolov8m.pt}, COCO-pretrained) is
+used. Training runs at image size 960\,px with batch size 16 for up to 80 epochs
+under AdamW with the Ultralytics default schedule, early-stopping on validation
+mAP@0.5 with a patience of 30 epochs. Default photometric / geometric
+augmentations (mosaic, HSV jitter) are kept enabled --- BIRDSAI is small-object
+heavy and mosaic is empirically beneficial in the SA bucket. The run terminates at
+epoch 32 with the best validation checkpoint locked at epoch 2 (val mAP@0.5
+= 0.421), at which point validation begins to deteriorate due to over-fitting
+on the small \texttt{TrainReal} split.
+
+\subsection{Training Curves}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{task1_loss_curve.png}
+\caption{YOLOv8-m training loss curves on BIRDSAI \texttt{TrainReal}.
+Validation mAP peaks at epoch 2 then decays --- early-stopping
+recovers the best checkpoint.}
+\label{fig:task1_loss}
+\end{figure}
+
+\textbf{Convergence behaviour.} The loss curve descends monotonically while the
+validation mAP\,@\,0.5 peaks very early (epoch 2 at 0.421) and then degrades. The
+model over-fits the limited \texttt{TrainReal} split rapidly --- early-stopping at
+patience 30 is doing nearly all of the work. This is consistent with the
+small-and-noisy nature of the BIRDSAI real split ($\approx$\,21\,k frames but heavy
+class imbalance and many tiny objects).
+
+\subsection{Quantitative Evaluation}
+
+Table~\ref{tab:task1} reports mAP@0.5 across all eight scale-class cells
+and the two super-class / overall roll-ups.
+
+\begin{table}[H]
+\centering
+\caption{Task 1 --- YOLOv8-m mAP@0.5 across scales and classes (BIRDSAI \texttt{TestReal}).}
+\label{tab:task1}
+\begin{tabular}{lr}
+\toprule
+\textbf{Scale / Category} & \textbf{YOLO} \\
+\midrule
+SA (Small Animals)    & 15.01 \\
+MA (Medium Animals)   & 22.66 \\
+LA (Large Animals)    & 70.79 \\
+\textbf{Animals (Overall)} & \textbf{36.15} \\
+SH (Small Humans)     & 0.15 \\
+MH (Medium Humans)    & 8.46 \\
+LH (Large Humans)     & 0.01 \\
+\textbf{Humans (Overall)}  & \textbf{2.87} \\
+\midrule
+\textbf{Overall}      & \textbf{19.51} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Single-image FPS on an RTX 4090: \textbf{89.6}.
+
+\subsection{Qualitative Analysis}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task1_easy.png}
+\caption{Task 1 (YOLOv8-m) --- easy panel (large, well-separated thermal targets).
+Predictions in green at conf $\geq$ 0.25.}
+\label{fig:task1_easy}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task1_hard.png}
+\caption{Task 1 (YOLOv8-m) --- hard panel (small clusters, distant low-contrast humans).
+Most failures are missed detections, not false positives.}
+\label{fig:task1_hard}
+\end{figure}
+
+Easy frames with large, well-separated animals at close range (LA bucket) are
+detected reliably with tight boxes (Figure~\ref{fig:task1_easy}). Hard frames
+--- sparse pixel clusters of distant humans, motion-blurred quadrupeds at the
+edge of the field of view --- are systematically missed
+(Figure~\ref{fig:task1_hard}). The dominant failure mode is recall: when YOLO
+fires it is reasonably accurate, but it does not fire often enough on small
+targets.
+
+\subsection{Discussion: Scale Behaviour}
+
+YOLO's scale curve is steep --- 15.01 $\to$ 22.66 $\to$ 70.79 across SA / MA / LA on
+Animals, and the Humans columns are nearly all zero except for the medium bucket.
+Two effects compound:
+
+\begin{enumerate}
+\item \textbf{Anchor / stride floor.} Single-stage YOLO regresses from feature
+pyramids whose finest stride is 8. Below $\sim 16 \times 16$ pixels (the SH bucket
+here), almost every Human box covers fewer than 4 stride-8 cells, which the
+regression head simply cannot localise.
+\item \textbf{Class imbalance.} Humans are far rarer than animals in BIRDSAI;
+with no explicit re-weighting (only YOLOv8's BCE head with implicit positive
+weights), the loss is dominated by the animal positives.
+\end{enumerate}
+
+This sets up the Task 2 comparison directly: a two-stage detector with FPN and
+(optionally) Focal Loss should narrow both gaps, especially the small-object one.
+
+\newpage
+
+% ============== Task 2: Faster R-CNN ==============
+\section{Task 2: Two-Stage Detection using Faster R-CNN + FPN (25 marks)}
+
+The objective of this task is to perform a comprehensive evaluation of object
+detection performance using the Faster R-CNN framework
+\cite{ren2017fasterrcnn,lin2017fpn}, while developing an understanding of two
+key aspects: (1) the impact of the classification loss function (CE vs.\ FL) on
+detection performance, and (2) the role of the Feature Pyramid Network (FPN)
+in handling objects at multiple scales. The setting is again
+\textbf{Real $\to$ Real} on BIRDSAI.
+
+\subsection{Architecture and Mathematical Formulation}
+
+\paragraph{Two-stage pipeline.} A ResNet-50 backbone produces feature maps which
+are aggregated into a Feature Pyramid Network with five output levels
+$\{P_2, P_3, P_4, P_5, P_6\}$ at strides $\{4, 8, 16, 32, 64\}$. The Region
+Proposal Network (RPN) emits class-agnostic objectness scores and bounding-box
+deltas at each pyramid level. After RoIAlign, the proposals are passed to a
+two-layer MLP head that outputs a class distribution and per-class box deltas.
+
+\paragraph{FPN top-down pathway.} Let $C_l$ denote the backbone feature at
+stride $2^{l}$. The FPN output $P_l$ is computed by combining a top-down stream
+with a lateral $1{\times}1$ projection:
+\[
+P_l \;=\; \mathrm{Conv}_{3\times 3}\Big( \mathrm{Conv}_{1\times 1}(C_l) \;+\; \mathrm{Up}_{\times 2}(P_{l+1}) \Big),
+\]
+which gives small-object scales access to deep semantic features without losing
+the fine spatial resolution of the early backbone stages.
+
+\paragraph{Classification losses.}
+\begin{enumerate}
+\item \textbf{Cross-Entropy (CE).} Standard negative log-likelihood:
+\[
+\mathcal{L}_{CE} = -\sum_{i=1}^{C} y_i \log(p_i),
+\]
+where $y_i$ is the one-hot ground-truth and $p_i$ the soft-maxed predicted score.
+\item \textbf{Focal Loss (FL).} Down-weights easy examples and focuses gradient
+on hard, mis-classified examples:
+\[
+\mathcal{L}_{FL}(p_t) = -\alpha_t (1-p_t)^{\gamma}\log(p_t),
+\]
+with $\gamma = 2.0$ and $\alpha = 0.25$ (the classic RetinaNet setting).
+The modulating factor $(1-p_t)^{\gamma}$ drives the loss contribution of easily
+classified samples toward zero, aggressively mining hard examples.
+\end{enumerate}
+The RPN loss and the box-regression term (smooth-$\ell_1$) are identical across
+the two variants --- only the ROI-head classification loss is swapped.
+
+\subsection{Training Setup}
+
+Both variants use the torchvision \texttt{fasterrcnn\_resnet50\_fpn} initialisation
+(COCO-pretrained), with the box predictor replaced for the 2-class problem
+(Animals + Humans + background). Training runs for 20 epochs with batch size 8,
+AdamW (lr $=10^{-4}$ on the head, $10^{-5}$ on the backbone), AMP enabled, with
+multi-scale training (shorter side resized in $[512, 832]$). Early stopping with
+patience 5 on validation mAP@0.5.
+
+\subsection{Training Curves}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{task2_loss_curve_ce.png}
+\caption{Faster R-CNN + FPN with Cross-Entropy classification head --- training loss vs.\ epoch.}
+\label{fig:task2_ce}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{task2_loss_curve_focal.png}
+\caption{Faster R-CNN + FPN with Focal Loss classification head --- training loss vs.\ epoch.}
+\label{fig:task2_focal}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{task2_loss_curve_compare.png}
+\caption{Direct comparison: total training loss CE vs.\ FL across all epochs.
+CE collapses faster because its target distribution is easier to match;
+FL plateaus higher because hard negatives stop contributing the moment they
+are confidently rejected.}
+\label{fig:task2_compare}
+\end{figure}
+
+\textbf{Convergence behaviour.} Both variants converge smoothly. CE's
+classification loss collapses fastest --- its target distribution is much easier
+to match. FL's classification term plateaus higher because hard negatives stop
+contributing to the loss the moment they are confidently rejected. Both variants
+reach their best validation mAP within the first half of training.
+
+\subsection{Quantitative Evaluation}
+
+\begin{table}[H]
+\centering
+\caption{Task 2 --- Faster R-CNN + FPN, CE vs.\ Focal Loss (mAP@0.5 on \texttt{TestReal}).}
+\label{tab:task2}
+\begin{tabular}{lrr}
+\toprule
+\textbf{Scale / Category}  & \textbf{FR-CE} & \textbf{FR-FL} \\
+\midrule
+SA (Small Animals)         & 31.45          & 18.19 \\
+MA (Medium Animals)        & 19.25          & 23.85 \\
+LA (Large Animals)         & 81.42          & 69.58 \\
+\textbf{Animals (Overall)} & \textbf{44.04} & 37.21 \\
+SH (Small Humans)          & 0.00           & 0.01  \\
+MH (Medium Humans)         & 21.14          & 8.18  \\
+LH (Large Humans)          & 0.00           & 0.00  \\
+\textbf{Humans (Overall)}  & \textbf{7.05}  & 2.73  \\
+\midrule
+\textbf{Overall}           & \textbf{25.54} & 19.97 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Single-image FPS on an RTX 4090: $\approx$ \textbf{45.7} (FR-CE), $\approx$ \textbf{44.4} (FR-FL).
+
+\subsection{Qualitative Analysis}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task2_ce_easy.png}
+\caption{Task 2 FR-CE --- easy panel.}
+\label{fig:task2_ce_easy}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task2_ce_hard.png}
+\caption{Task 2 FR-CE --- hard panel (small clusters, occlusion). FR-CE
+recovers more medium-scale humans than YOLO did on the same hard frame.}
+\label{fig:task2_ce_hard}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task2_focal_easy.png}
+\caption{Task 2 FR-FL (Focal Loss) --- easy panel.}
+\label{fig:task2_focal_easy}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task2_focal_hard.png}
+\caption{Task 2 FR-FL (Focal Loss) --- hard panel. Focal occasionally hallucinates
+extra animal boxes on bright thermal background --- a known side-effect of focal
+weighting when the negative population is dominated by easy backgrounds.}
+\label{fig:task2_focal_hard}
+\end{figure}
+
+On easy frames both variants produce visually equivalent boxes; on hard frames
+CE recovers more medium-scale humans (e.g.\ groups around vehicles) while Focal
+sometimes hallucinates extra animal boxes on bright thermal background --- a known
+side-effect of focal weighting when the negative population is dominated by
+easy backgrounds.
+
+\paragraph{YOLO vs.\ Faster R-CNN cross-method comparison.} On the same hard
+frame (cluster of distant humans near a treeline), YOLO returns 0 boxes;
+FR-CE returns 2/4 humans with reasonable IoU. YOLO's strength is large-animal
+speed; FR-CE's strength is multi-scale recall.
+
+\subsection{Discussion}
+
+\paragraph{CE vs.\ Focal Loss.} CE wins overall by a wide margin
+(25.54 vs.\ 19.97 overall mAP). This is counter-intuitive at first --- Focal Loss is
+\emph{designed} to help with class imbalance --- but Faster R-CNN's RPN already
+filters background heavily before the ROI head sees a sample, so the imbalance
+Focal would normally fix has mostly been addressed upstream. Focal's main effect
+here is to down-weight the abundant easy \emph{animal} positives, which hurts
+more than it helps. Where Focal does deliver is the medium-Animal bucket
+(23.85 vs.\ 19.25): genuinely hard-but-correct samples get a relative boost.
+
+\paragraph{FPN's contribution.} The single biggest differentiator from YOLO is
+the small-Animal bucket (31.45 for FR-CE vs.\ 15.01 for YOLO --- a $2{\times}$
+gap). FPN's top-down pathway gives the small-object scale access to deep
+semantic features, and the per-level RoIAlign means tiny boxes are not regressed
+from a coarse-stride feature map. The gain is concentrated where it should be
+--- the SA bucket. Large-animal numbers (LA = 81 vs.\ 71) are also higher,
+mostly because two-stage detectors place tighter boxes once the proposal
+is on-target.
+
+\paragraph{Speed-accuracy trade-off vs.\ Task 1.} YOLO is roughly $2{\times}$
+faster ($\approx 90$ FPS vs.\ $\approx 45$ FPS) but loses 6 mAP overall and
+$\approx 16$ mAP on small Animals. For real-time aerial deployment YOLO is
+the obvious pick; for offline scoring (e.g.\ benchmark submissions where every
+recall point counts) Faster R-CNN + FPN with CE is the better choice.
+
+\newpage
+
+% ============== Task 3: Deformable DETR ==============
+\section{Task 3: Evaluation and Fine-Tuning using Deformable DETR (40 marks)}
+
+The objective of this task is to evaluate and improve object detection performance
+using the Deformable DETR framework \cite{zhu2021ddetr} on BIRDSAI, while developing
+an understanding of how transformer-based detectors differ from and improve upon
+traditional CNN-based approaches. The setting is again \textbf{Real $\to$ Real}.
+
+\subsection{Architecture and Mathematical Formulation}
+
+\paragraph{Deformable Multi-Scale Attention.} Standard DETR cross-attention
+attends densely to every spatial location, leading to slow convergence. The
+deformable variant restricts each query to a small set of $K$ learned reference
+locations per feature level. For a query feature $\mathbf{z}_q$ at reference
+point $\mathbf{p}_q$, deformable attention is computed across all $L$ feature
+levels $\{\mathbf{x}_l\}$ as
+\[
+\mathrm{DefAttn}(\mathbf{z}_q, \mathbf{p}_q, \{\mathbf{x}_l\}) =
+\sum_{m=1}^{M} W_m \Big[ \sum_{l=1}^{L} \sum_{k=1}^{K}
+A_{mlqk} \cdot W'_m \, \mathbf{x}_l(\phi_l(\mathbf{p}_q) + \Delta\mathbf{p}_{mlqk}) \Big],
+\]
+where $A_{mlqk}$ are learned attention weights and $\Delta\mathbf{p}_{mlqk}$ are
+learned sampling offsets. With $L=4$ feature scales and $K=4$ sampling points
+per scale, each query touches at most $LK = 16$ feature locations regardless of
+input size --- the source of Deformable DETR's improved convergence rate over
+vanilla DETR.
+
+\paragraph{SetCriterion (Hungarian) loss.} Predictions and targets are matched
+via the optimal bipartite assignment $\hat{\sigma}$ that minimises a pair-wise
+cost combining classification and localisation:
+\[
+\hat{\sigma} = \arg\min_{\sigma} \sum_i \big[
+- \mathbf{1}_{c_i \neq \emptyset}\, \hat{p}_{\sigma(i)}(c_i)
++ \mathbf{1}_{c_i \neq \emptyset}\, \mathcal{L}_{\text{box}}(\mathbf{b}_i, \hat{\mathbf{b}}_{\sigma(i)})
+\big].
+\]
+The optimised loss combines focal-style classification, L1 box regression, and
+generalised IoU (GIoU):
+\[
+\mathcal{L}_{\text{Hungarian}} = \sum_i \Big[
+- \log \hat{p}_{\hat{\sigma}(i)}(c_i)
++ \lambda_{L1}\, \|\mathbf{b}_i - \hat{\mathbf{b}}_{\hat{\sigma}(i)}\|_1
++ \lambda_{\text{giou}}\, \mathcal{L}_{\text{GIoU}}(\mathbf{b}_i, \hat{\mathbf{b}}_{\hat{\sigma}(i)})
+\Big].
+\]
+This eliminates the need for hand-designed components such as anchor boxes
+and NMS post-processing.
+
+\subsection{Training Setup}
+
+The HuggingFace \texttt{SenseTime/deformable-detr} checkpoint is used as the
+pretrained model (ResNet-50 backbone, 6-layer encoder, 6-layer decoder,
+300 object queries). Three fine-tuning regimes are run, each for 5 epochs at
+batch size 2 (the largest that fits in 24 GB at 1333 px) with AMP enabled,
+AdamW (lr $=2{\times}10^{-4}$ for the heads / encoder / decoder, $2{\times}10^{-5}$
+for the backbone when un-frozen, weight decay $10^{-4}$):
+\begin{enumerate}
+\item \textbf{Exp 1 --- full fine-tune} (all parameters trainable),
+\item \textbf{Exp 2 --- decoder + heads only} (backbone and encoder frozen),
+\item \textbf{Exp 3 --- encoder + heads only} (backbone and decoder frozen).
+\end{enumerate}
+
+\subsection{Training Curves}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{task3_loss_curve.png}
+\caption{Deformable DETR fine-tuning loss curves for Exp 1 (full),
+Exp 2 (decoder + heads), and Exp 3 (encoder + heads).}
+\label{fig:task3_loss}
+\end{figure}
+
+\textbf{Convergence behaviour.}
+\begin{itemize}
+\item \textbf{Exp 1 (full FT)} descends fastest in the first epoch
+($2.21 \to 1.49$) and then plateaus while validation loss starts rising ---
+classic small-data over-fit; we keep the epoch-2 checkpoint.
+\item \textbf{Exp 2 (decoder + heads)} descends slower since the encoder
+representation is frozen; train loss bottoms out at $\approx 0.57$, but
+validation loss is best at epoch 1 (1.5805) and rises thereafter.
+\item \textbf{Exp 3 (encoder + heads)} descends fast in epoch 1
+($2.21 \to 1.43$ --- close to Exp 1's first-epoch slope, confirming the encoder
+dominates feature adaptation), then plateaus around $0.52$ by epoch 5.
+\end{itemize}
+
+\subsection{Quantitative Evaluation}
+
+All four columns below were produced in a single \texttt{task3.evaluate --all}
+pass over \texttt{TestReal} (15{,}494 frames) so they are directly comparable.
+
+\begin{table}[H]
+\centering
+\caption{Task 3 --- Deformable DETR mAP@0.5: Pretrained vs.\ three fine-tuning regimes.}
+\label{tab:task3}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Scale / Category} & \textbf{Pretrained} & \textbf{Exp1} & \textbf{Exp2} & \textbf{Exp3} \\
+\midrule
+SA (Small Animals)        &  1.85 &  8.32 & \textbf{20.73} & 14.94 \\
+MA (Medium Animals)       &  1.53 & \textbf{14.22} &  8.41 &  9.44 \\
+LA (Large Animals)        & 23.46 & 60.81 & 51.30 & \textbf{62.91} \\
+\textbf{Animals (Overall)}&  8.94 & 27.78 & 26.81 & \textbf{29.10} \\
+SH (Small Humans)         &  0.00 &  0.02 & \textbf{0.06}  &  0.00 \\
+MH (Medium Humans)        &  0.16 & \textbf{13.53} &  9.96 &  8.56 \\
+LH (Large Humans)         &  0.02 & \textbf{0.05}  &  0.01 &  0.01 \\
+\textbf{Humans (Overall)} &  0.06 & \textbf{4.53}  &  3.34 &  2.86 \\
+\midrule
+\textbf{Overall}          &  \textbf{4.50} & \textbf{16.16} & 15.08 & 15.98 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Single-image FPS on an RTX 4090 (pretrained eval): \textbf{23.8}.
+
+\subsection{Qualitative Analysis}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task3_easy.png}
+\caption{Deformable DETR Exp 1 (full FT) --- easy panel. Tightly localised
+boxes around prominent thermal targets; the query budget under-saturates
+dense scenes.}
+\label{fig:task3_easy}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task3_hard.png}
+\caption{Deformable DETR Exp 1 (full FT) --- hard panel. DDETR misses small
+clusters of animals where YOLO and FR-CNN recover them, consistent with the
+sub-CNN small-Animal mAP.}
+\label{fig:task3_hard}
+\end{figure}
+
+The qualitative impression matches the headline number --- DDETR's
+deformable-attention sampling offsets, even after full fine-tuning, are a poor
+fit for the IR small-object regime: high-confidence queries land on the obvious
+foreground but the query budget under-saturates dense scenes, producing
+high-precision but low-recall predictions.
+
+\subsection{Discussion}
+
+\paragraph{Pretrained baseline.} 4.50\% overall mAP@0.5 --- well below Task 1
+(19.51) or Task 2 (25.54). All of the residual signal lives in the LA bucket
+(23.46); everything else is essentially noise. This is unsurprising: DDETR
+was pretrained on COCO, whose label \texttt{person} overlaps somewhat with
+our \emph{Human} but whose animal labels (cat, dog, horse, cow, \ldots) do not
+align with thermal-IR antelopes / elephants. The three fine-tuning experiments
+are precisely the experiments needed to overwrite that prior.
+
+\paragraph{Effectiveness of the three regimes.} All three lift overall mAP
+from 4.50 $\to$ 15--16\% ($\approx 3.4{\times}$ the pretrained model). The win
+is driven almost entirely by the Animals super-class (8.94 $\to$ 27--29\%):
+every fine-tuning regime succeeds at re-binding the COCO-pretrained class prior
+to the BIRDSAI label space. Exp 1 (full FT) is the headline winner at
+\textbf{16.16\%} overall, narrowly ahead of Exp 3 (15.98\%, encoder + heads)
+and Exp 2 (15.08\%, decoder + heads). The fact that the three results sit
+within a 1.1-point band tells us the bottleneck on this dataset is not which
+transformer block is trainable, but the heads' ability to land box queries on
+a small, IR-domain target distribution --- and that head is shared across
+all three regimes.
+
+\paragraph{Where the regimes differ --- scale behaviour.} The picture changes
+sharply when we look at small objects. \textbf{Exp 2 (decoder + heads) is
+best for SA} (20.73 vs.\ 8.32 / 14.94) --- freezing the encoder forces the
+deformable-attention sampling offsets to remain at their COCO settings, which
+evidently happen to be well-suited to small foreground regions, while Exp 1 / Exp 3
+update the encoder and shift those sampling offsets toward larger objects.
+\textbf{Exp 3 conversely is best for LA} (62.91): freeing the encoder while
+freezing the decoder lets multi-scale features re-tune toward thermal large-animal
+blobs without disturbing the query-content mechanism. \textbf{Exp 1 (full FT)
+is the most balanced} across MA / Humans buckets.
+
+\paragraph{Comparison vs.\ the CNN detectors of Tasks 1 \& 2.} YOLOv8-m on the
+same \texttt{TestReal} reaches 19.51\% overall; FR-CNN-CE reaches 25.54\%.
+Deformable DETR, even after fine-tuning, plateaus at 15--16\% --- it is
+\textbf{below both} CNN detectors. Two hypotheses: (i) DDETR's transformer
+needs more data than 5 epochs of \texttt{TrainReal} to fully shake off the
+COCO prior, especially given we cap fine-tuning at 5 epochs to fit the GPU
+budget; (ii) deformable attention's small fixed number of sampling locations
+per query is a poor fit for very-small thermal targets --- exactly the regime
+where YOLO's anchor-based dense prediction has a structural advantage.
+
+\paragraph{Why transformer detectors can in principle outperform traditional
+methods.} The gap above is a fine-tuning-budget gap, not a representational
+one. End-to-end DETR-style models remove anchor-box / NMS hyper-parameters
+and let the model learn its own duplicate-suppression via the Hungarian
+matcher; deformable variants additionally inherit a multi-scale receptive
+field via attention. With 50--100 epochs of training (rather than 5) and
+LSJ-style augmentation we would expect the MA / SH / MH cells to close,
+since those are the regimes where DETR's content-conditioned queries help
+most. On a \emph{small} fine-tuning budget, however, the inductive bias of
+CNN detectors wins.
+
+\paragraph{Speed-accuracy trade-off.} Pretrained DDETR runs at \textbf{23.8 FPS}
+on a single RTX 4090 --- compared to $\sim 90$ FPS for YOLOv8-m and $\sim 45$
+FPS for FR-CNN. So at \emph{equal} accuracy DDETR sits behind YOLO on both
+axes, and only beats FR-CNN on speed. The transformer's architectural
+overhead (encoder / decoder stacks) is the cost; in this assignment's setting
+it does not pay back on accuracy.
+
+\newpage
+
+% ============== Task 4: Domain Adaptation ==============
+\section{Task 4: Domain Adaptation (Synthetic $\to$ Real, Bonus 10 marks)}
+
+The objective of this task is to study the impact of domain shift on object
+detection and to evaluate how a domain-adaptation strategy can improve
+performance when training on synthetic data and testing on real data. The
+setting changes to \textbf{Synthetic $\to$ Real}: training on
+\texttt{TrainSimulation}, evaluation on \texttt{TestReal}.
+
+\subsection{Setup and Choice of Base Model}
+
+\paragraph{Source / target domains.} Source = labelled \texttt{TrainSimulation}
+(synthetic BIRDSAI). Target = \texttt{TestReal} (real BIRDSAI, used \emph{only}
+for evaluation; the adaptation method does not consume any \texttt{TrainReal}
+labels).
+
+\paragraph{Model under adaptation.} YOLOv8-m. Although Faster R-CNN + FPN
+leads the in-domain leaderboard (Task 2: 25.54 mAP), we adapt YOLO here for
+two reasons: (i) it has the fastest train / eval cycle on a single RTX 4090,
+leaving compute budget to actually compare baseline vs.\ adapted within the
+assignment timeline; (ii) it is the model the rest of the report has
+scaled-bucket numbers for (Task 1), so the Table~\ref{tab:task4} baseline column
+is directly comparable.
+
+\paragraph{Adaptation method --- heavy domain randomisation on the source.}
+On top of YOLOv8's default photometric / geometric pipeline we enable
+\texttt{mixup=0.3}, \texttt{copy-paste=0.5}, raise HSV-V to 0.6 and HSV-S to 0.3,
+and widen the affine pool to \texttt{degrees=15 / translate=0.2 / scale=0.7}
+(see \texttt{task4/train.py:\_route\_yolo}). The intuition is that BIRDSAI's
+synthetic-to-real gap is dominated by low-level appearance shift (FLIR sensor
+noise, contrast compression, motion blur), so an \emph{augmentation-first}
+adaptation that perturbs colour and shape statistics on the labelled source
+narrows the gap without requiring access to target labels --- a pure
+unsupervised-DA recipe in the spirit of Tobin et al.\ (Domain Randomisation,
+IROS 2017) and the strong-augmentation lineage of recent UDA-detection
+literature \cite{hnewa2021msdayolo}.
+
+\paragraph{Why not adversarial DA-FRCNN here.} The Chen et al.\ CVPR 2018
+recipe \cite{chen2018dafrcnn} (image + instance domain classifiers with a
+gradient-reversal layer) is implemented in \texttt{task4/da\_frcnn.py} and
+\texttt{task4/train\_da\_frcnn.py} and remains the recommended approach if
+compute permits a second pass; it is not the model under evaluation in
+Table~\ref{tab:task4}.
+
+\subsection{Training Details}
+
+\begin{itemize}
+\item \textbf{Architecture.} YOLOv8-m initialised from \texttt{yolov8m.pt},
+identical to Task 1.
+\item \textbf{Optimisation.} Ultralytics defaults (SGD + cosine LR),
+\texttt{imgsz=640}, \texttt{batch=4}, 15 epochs, AMP enabled. Identical for
+both baseline and adapted runs --- the \emph{only} delta is the augmentation
+strength described above.
+\item \textbf{Splits.} Both runs train on labelled \texttt{TrainSimulation}.
+Crucially, the adapted run does \textbf{not} see \texttt{TrainReal} labels ---
+the synthetic-real gap is bridged entirely on the source side via augmentation.
+\item \textbf{Outputs.} Baseline checkpoint $\to$
+\texttt{outputs/task4/yolo\_baseline/runs/yolo\_syn\_baseline/weights/best.pt}.
+Adapted checkpoint $\to$
+\texttt{outputs/task4/yolo\_da/runs/yolo\_syn\_da/weights/best.pt}.
+Both are scored by \texttt{task4.evaluate} against \texttt{TestReal}, identical
+pipeline to Task 1 evaluation.
+\end{itemize}
+
+\subsection{Quantitative Evaluation}
+
+\begin{table}[H]
+\centering
+\caption{Task 4 --- Domain Adaptation Performance (Synthetic $\to$ Real),
+mAP@0.5 on \texttt{TestReal}.}
+\label{tab:task4}
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Scale / Category}  & \textbf{Baseline} & \textbf{Adapted} & $\boldsymbol{\Delta}$ \\
+\midrule
+SA (Small Animals)         & 14.57          & \textbf{27.44} & $+12.87$ \\
+MA (Medium Animals)        &  2.69          &  1.63          & $-1.06$  \\
+LA (Large Animals)         &  3.64          & \textbf{12.27} & $+8.63$  \\
+\textbf{Animals (Overall)} &  6.97          & \textbf{13.78} & $+6.81$  \\
+SH (Small Humans)          &  0.00          &  0.00          & 0.00     \\
+MH (Medium Humans)         &  0.06          &  0.19          & $+0.13$  \\
+LH (Large Humans)          &  4.57          &  2.07          & $-2.50$  \\
+\textbf{Humans (Overall)}  &  1.55          &  0.75          & $-0.80$  \\
+\midrule
+\textbf{Overall}           &  4.26          & \textbf{7.27}  & $\mathbf{+3.01}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The adapted model improves overall mAP by \textbf{+3.0 absolute points
+(+71\% relative)} over the synthetic-only baseline, almost entirely driven
+by the Animals super-class (6.97 $\to$ 13.78). The largest single gain is on
+Small Animals (+12.87 pts; nearly $2{\times}$) and Large Animals (+8.6 pts;
+$>3{\times}$). Humans regresses slightly (1.55 $\to$ 0.75) --- discussed
+in Section~\ref{sec:t4discussion}.
+
+\subsection{Qualitative Analysis}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task4_sample_00.png}
+\caption{Task 4 --- side-by-side: ground truth (left), baseline (middle), adapted (right). Sample 00.}
+\label{fig:task4_00}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task4_sample_02.png}
+\caption{Task 4 --- side-by-side comparison, sample 02. Adapted recovers
+small-animal targets the baseline misses entirely.}
+\label{fig:task4_02}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{task4_sample_05.png}
+\caption{Task 4 --- side-by-side comparison, sample 05. Tighter localisation
+on close-up large animals after adaptation.}
+\label{fig:task4_05}
+\end{figure}
+
+Side-by-side predictions on eight \texttt{TestReal} frames are saved to
+\texttt{outputs/task4/yolo\_viz/sample\_00.png}\,\ldots\,\texttt{sample\_07.png}.
+Three patterns are consistent across the panel:
+
+\begin{enumerate}
+\item \textbf{Recovery of low-contrast small animals.} On thermal frames where
+animals appear as faint blobs (e.g.\ distant herd shots), the baseline either
+misses the box entirely or fires a low-confidence guess at the wrong scale;
+the adapted model places tight, correctly-sized boxes --- consistent with the
++12.87-pt SA gain in Table~\ref{tab:task4}.
+\item \textbf{Better large-animal localisation under sensor noise.} Baseline
+boxes on close-up large animals tend to over-cover the frame or fragment the
+animal into multiple low-confidence detections; the adapted model emits a
+single tight box, matching the LA gain of +8.6 pts.
+\item \textbf{Human regressions are confidence-driven, not localisation-driven.}
+Where the baseline does fire on humans, its boxes are usually well-placed;
+the adapted model often suppresses them entirely (no box) rather than
+mis-localising --- i.e.\ the regression is a recall drop, not a precision drop.
+\end{enumerate}
+
+The training curve under the adaptation recipe is plotted in
+\texttt{outputs/plots/task4\_loss\_curve.png}: heavy aug depresses both
+training and in-domain validation mAP at epoch 1 relative to the baseline
+(0.926 vs.\ $\approx 0.95$), but recovers monotonically thereafter
+(epoch 15 = 0.968), confirming the model is \emph{learning to be invariant}
+to the augmentations rather than over-fitting through them.
+
+\subsection{Discussion}
+\label{sec:t4discussion}
+
+\paragraph{Why augmentation-only DA works on Animals.} BIRDSAI's
+synthetic $\leftrightarrow$ real gap is dominated by low-level appearance
+shift --- FLIR sensor noise, contrast compression, motion blur --- rather
+than by geometry or object semantics. Heavy HSV / mixup / copy-paste
+perturbation on the labelled synthetic source forces the detector to ignore
+exactly those low-level cues, which transfers directly to the real thermal
+frames. The +6.8-pt Animals lift, monotone in-domain val improvement
+(0.926 $\to$ 0.968 over 15 epochs), and the disproportionate gain on the
+small and large extremes (where appearance cues dominate over context) are
+all consistent with this interpretation.
+
+\paragraph{Why Humans regresses.} The Humans class is a minority both in
+pixel count and in instance count within \texttt{TrainSimulation}, and humans
+in BIRDSAI are typically small and low-contrast in thermal --- i.e.\ they
+look statistically similar to the most-perturbed regions of the augmented
+images. Heavy aug therefore (a) further shrinks the \emph{effective} number
+of human gradient steps the model sees in a recognisable form and (b)\ makes
+humans confusable with augmented background patches. The result is a recall
+collapse on humans (1.55 $\to$ 0.75 mAP, $-0.8$ pts) while precision on the
+boxes that \emph{do} fire remains reasonable. A class-balanced augmentation
+schedule (e.g.\ weaker copy-paste on minority classes, or oversampling
+human-bearing frames) would likely close this gap.
+
+\paragraph{Comparison to other tasks.} The adapted YOLO at 7.27 mAP@0.5 still
+trails Task 1's fully-supervised on real data YOLO (19.51 mAP) by
+$\approx 12$ pts, which sets the headroom for labelled-real training. The
++3.0-pt adapted-vs-baseline lift recovers $\approx 25\%$ of that
+synthetic-vs-real headroom \emph{without} using any real labels --- competitive
+with Animals-on-thermal numbers reported by domain-randomisation recipes in
+the UDA detection literature.
+
+\paragraph{Limitations.} (i) Single seed; the per-run variance of YOLO at
+this scale is non-trivial and we did not estimate it. (ii) The adversarial
+DA-FRCNN recipe \cite{chen2018dafrcnn} is wired in \texttt{task4/da\_frcnn.py}
+and \texttt{task4/train\_da\_frcnn.py} but not run for Table~\ref{tab:task4}
+due to compute budget; it is the natural follow-up to evaluate whether
+adversarial alignment closes the human-class gap that augmentation alone
+leaves open.
+
+\newpage
+
+% ============== Comprehensive Comparative Analysis ==============
+\section{Comprehensive Comparative Analysis}
+
+Table~\ref{tab:summary} consolidates the headline numbers from all four
+tasks for a single-shot view of the speed-accuracy trade-off.
+
+\begin{table}[H]
+\centering
+\caption{Comprehensive comparison across all detector families and settings (mAP@0.5 on \texttt{TestReal}).}
+\label{tab:summary}
+\begin{tabular}{lllrrrr}
+\toprule
+\textbf{Task} & \textbf{Detector} & \textbf{Setting} & \textbf{Animals} & \textbf{Humans} & \textbf{Overall} & \textbf{FPS} \\
+\midrule
+1 & YOLOv8-m              & Real $\to$ Real & 36.15 & 2.87 & 19.51 & 89.6 \\
+2 & FR-CNN + FPN (CE)     & Real $\to$ Real & \textbf{44.04} & \textbf{7.05} & \textbf{25.54} & 45.7 \\
+2 & FR-CNN + FPN (Focal)  & Real $\to$ Real & 37.21 & 2.73 & 19.97 & 44.4 \\
+3 & D-DETR (Pretrained)   & Real $\to$ Real &  8.94 & 0.06 &  4.50 & 23.8 \\
+3 & D-DETR (Exp 1, full FT) & Real $\to$ Real & 27.78 & \textbf{4.53} & \textbf{16.16} & 23.8 \\
+3 & D-DETR (Exp 2, dec.)  & Real $\to$ Real & 26.81 & 3.34 & 15.08 & 23.8 \\
+3 & D-DETR (Exp 3, enc.)  & Real $\to$ Real & \textbf{29.10} & 2.86 & 15.98 & 23.8 \\
+\midrule
+4 & YOLO (Baseline)       & Syn $\to$ Real  & 6.97  & 1.55 & 4.26 & 89.6 \\
+4 & YOLO (Adapted, DR)    & Syn $\to$ Real  & \textbf{13.78} & 0.75 & \textbf{7.27} & 89.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Headline findings.}
+
+\begin{enumerate}
+\item \textbf{Faster R-CNN + FPN with CE wins the in-domain benchmark}
+(25.54\% overall) by combining a strong RPN-filtered classification head with
+the multi-scale features of FPN. Its $2{\times}$ small-Animal gain over YOLO
+(31.45 vs.\ 15.01) is the most dramatic single-scale win in the report.
+
+\item \textbf{YOLO is the speed-accuracy Pareto pick} for real-time aerial
+deployment --- $2{\times}$ the FR-CNN throughput at the cost of 6 mAP overall.
+
+\item \textbf{Deformable DETR is below both CNN detectors after a 5-epoch
+fine-tune.} The transformer's attention budget is too small to outperform CNN
+inductive biases on thermal small objects within this fine-tuning budget;
+nevertheless every fine-tuning regime lifts overall mAP by $\approx 3.4{\times}$
+from the COCO-pretrained baseline.
+
+\item \textbf{Scale-specific fine-tuning regimes win different scale buckets.}
+Decoder-only fine-tuning is best for small Animals (it freezes the COCO-tuned
+deformable sampling offsets that happen to suit small foreground regions);
+encoder-only fine-tuning is best for large Animals (it re-tunes multi-scale
+features without disturbing the query-content mechanism).
+
+\item \textbf{Heavy domain randomisation closes 25\% of the synthetic-real gap
+without using a single real label.} +12.87 pts on Small Animals is the
+largest single bucket move in the report and demonstrates that a substantial
+portion of BIRDSAI's domain shift is low-level appearance shift, not
+object-level semantic shift.
+
+\item \textbf{The Humans super-class is universally difficult.} Across all
+six in-domain detector configurations the Humans-Overall column never exceeds
+7.05\% (FR-CE). The dominant failure mode is small-scale recall: BIRDSAI's
+SH bucket sits at $\approx 0$ for every method we trained.
+\end{enumerate}
+
+\newpage
+
+% ============== Implementation Notes ==============
+\section{Implementation Notes and Assumptions}
+
+\begin{itemize}
+\item \textbf{Evaluator.} All four tasks call into \texttt{common/eval\_utils.py};
+identical IoU threshold (0.5) and identical scale-bucket assignment.
+\item \textbf{Negative frames.} Frames with zero ground-truth boxes are
+retained; predictions on them count as false positives.
+\item \textbf{Class mapping.} \texttt{class}=0 $\to$ Animals,
+\texttt{class}=1 $\to$ Humans everywhere. The \texttt{species} field is
+ignored.
+\item \textbf{Pretrained DETR class space.} For Task 3's pretrained baseline
+we score only against the COCO classes that map back to our two categories;
+predictions on out-of-vocabulary COCO labels are dropped at evaluation time.
+\item \textbf{Compute.} Single RTX 4090 (24 GB). All Task 3 trainings run
+with AMP and batch 2 because deformable attention with 1333-pixel images
+saturates memory at batch 4.
+\item \textbf{Hyperparameters.} All choices are documented in the per-task
+\texttt{task\{1,2,3,4\}.sh} scripts; running \texttt{./run\_all.sh
+<BIRDSAI\_root>} reproduces the full pipeline.
+\end{itemize}
+
+% ============== Availability ==============
+\section{Availability of Model Weights and Outputs}
+
+In accordance with the assignment's submission guidelines (the in-zip submission
+is restricted to source code and the report), all trained model checkpoints,
+training logs, evaluation JSON results, plots, and qualitative
+visualisations have been hosted on a public Google Drive with view-only
+download access.
+
+\textbf{Download Link:} \href{https://drive.google.com/drive/folders/1k7Yg5FrCqZwAq1QL0qVKaJ4n_UhG3rcW?usp=sharing}{\nolinkurl{https://drive.google.com/drive/folders/1k7Yg5FrCqZwAq1QL0qVKaJ4n_UhG3rcW}}
+
+The Drive root contains:
+\begin{itemize}
+\item \texttt{task1/}: YOLOv8-m best.pt, training logs, evaluation JSON, viz panels.
+\item \texttt{task2/}: FR-CE and FR-FL best/last checkpoints, history JSONs,
+training logs, evaluation JSON, viz panels.
+\item \texttt{task3/}: Three Deformable DETR fine-tuned checkpoints
+(\texttt{ddetr\_exp\{1,2,3\}\_best/}), per-experiment training history,
+joint evaluation results, viz panels.
+\item \texttt{task4/}: YOLO Syn-baseline and Syn-adapted checkpoints, training
+logs, evaluation JSON, eight side-by-side visualisation panels.
+\item \texttt{plots/}: All six loss-curve plots (\texttt{task1\_loss\_curve.png},
+\texttt{task2\_loss\_curve\_\{ce,focal,compare\}.png},
+\texttt{task3\_loss\_curve.png}, \texttt{task4\_loss\_curve.png}).
+\end{itemize}
+
+\emph{Note for evaluators:} to reproduce the reported numbers, download the
+\texttt{task\{1,2,3,4\}/} weight directories from the Drive link, place them
+under \texttt{<repo>/outputs/task\{1,2,3,4\}/} preserving the relative
+structure, and execute \texttt{./run\_all.sh <BIRDSAI\_root>} (or any of the
+per-task \texttt{task\{1,2,3,4\}.sh evaluate <BIRDSAI\_root>} scripts).
+
+% ============== Conclusion ==============
+\section{Conclusion}
+
+This assignment provided a rigorous empirical comparison of three families of
+modern object detectors on a long-wave thermal-IR aerial surveillance dataset.
+
+\textbf{Faster R-CNN + FPN with Cross-Entropy was the strongest in-domain
+detector} (25.54\% overall mAP@0.5), confirming the empirical value of
+multi-scale top-down feature aggregation for small-target detection in
+thermal imagery. The Region Proposal Network's pre-filtering of background
+samples renders Focal Loss largely ineffective in this two-stage setting ---
+Cross-Entropy outperforms Focal Loss by 5.6 mAP overall.
+
+\textbf{YOLOv8-m was the speed-accuracy Pareto optimum} (19.51\% at 89.6 FPS),
+trading a 6-point overall mAP deficit for a $2{\times}$ throughput advantage
+over Faster R-CNN; for real-time aerial-surveillance scenarios the
+single-stage detector remains the operational choice.
+
+\textbf{Deformable DETR consistently sat below both CNN detectors after a
+5-epoch fine-tune} (16.16\% under Exp 1, full fine-tune). The three
+fine-tuning regimes confirmed that the encoder dominates feature adaptation
+(Exp 1 / Exp 3 share fast first-epoch loss collapse, Exp 2 lags), but also
+that scale-specific buckets are won by different freezes: decoder-only
+freezing preserves COCO-tuned sampling offsets that happen to suit small
+foreground regions (best SA), while encoder-only freezing re-tunes
+multi-scale features without disturbing the query-content mechanism
+(best LA).
+
+\textbf{Heavy domain-randomisation augmentation closed 25\% of the
+synthetic-to-real gap} without consuming a single real label. The +12.87-pt
+gain on Small Animals (14.57 $\to$ 27.44) is the largest single-bucket
+improvement in the report and validates the hypothesis that BIRDSAI's
+domain shift is dominated by low-level appearance shift. The minority Humans
+class regressed under the same recipe --- a known failure mode of
+class-agnostic strong augmentation.
+
+Beyond the immediate quantitative findings, the cross-detector comparison
+highlights two structural insights: (1) inductive biases (FPN, anchors)
+remain critical when the labelled training budget is small, and (2) the
+class imbalance between Animals and Humans in BIRDSAI is the dominant
+unsolved difficulty --- every method tested here under-detects the small
+Humans bucket by an order of magnitude relative to its small Animals bucket,
+suggesting that future work should focus on class-balanced sampling, focused
+human-only fine-tuning, and target-aware augmentation rather than further
+backbone tuning.
+
+\bibliographystyle{plain}
+\begin{thebibliography}{9}
+
+\bibitem{bondi2020birdsai}
+E.~Bondi, R.~Jain, P.~Aggrawal, S.~Anand, R.~Hannaford, A.~Kapoor,
+J.~Piavis, S.~Shah, L.~Joppa, B.~Dilkina, and M.~Tambe.
+\newblock BIRDSAI: A dataset for detection and tracking in aerial thermal
+infrared videos.
+\newblock In \emph{WACV}, 2020.
+
+\bibitem{redmon2016yolo}
+J.~Redmon, S.~Divvala, R.~Girshick, and A.~Farhadi.
+\newblock You Only Look Once: Unified, real-time object detection.
+\newblock In \emph{CVPR}, 2016.
+
+\bibitem{ren2017fasterrcnn}
+S.~Ren, K.~He, R.~Girshick, and J.~Sun.
+\newblock Faster R-CNN: Towards real-time object detection with Region
+Proposal Networks.
+\newblock \emph{IEEE TPAMI}, 39(6):1137--1149, 2017.
+
+\bibitem{lin2017fpn}
+T.-Y.~Lin, P.~Doll\'ar, R.~Girshick, K.~He, B.~Hariharan, and S.~Belongie.
+\newblock Feature Pyramid Networks for object detection.
+\newblock In \emph{CVPR}, 2017.
+
+\bibitem{lin2017focal}
+T.-Y.~Lin, P.~Goyal, R.~Girshick, K.~He, and P.~Doll\'ar.
+\newblock Focal Loss for dense object detection.
+\newblock In \emph{ICCV}, 2017.
+
+\bibitem{zhu2021ddetr}
+X.~Zhu, W.~Su, L.~Lu, B.~Li, X.~Wang, and J.~Dai.
+\newblock Deformable DETR: Deformable transformers for end-to-end object
+detection.
+\newblock In \emph{ICLR}, 2021.
+
+\bibitem{hnewa2021msdayolo}
+M.~Hnewa and H.~Radha.
+\newblock Multiscale Domain Adaptive YOLO for cross-domain object detection.
+\newblock In \emph{IEEE ICIP}, 2021.
+
+\bibitem{chen2018dafrcnn}
+Y.~Chen, W.~Li, C.~Sakaridis, D.~Dai, and L.~Van Gool.
+\newblock Domain Adaptive Faster R-CNN for object detection in the wild.
+\newblock In \emph{CVPR}, 2018.
+
+\bibitem{khanh2024drumt}
+T.~L.~B.~Khanh, H.-H.~Nguyen, L.~H.~Pham, D.~N.-N.~Tran, and J.~W.~Jeon.
+\newblock Dynamic Retraining-Updating Mean Teacher for source-free object
+detection.
+\newblock 2024.
+
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,103 @@
+Subject: MOM & Progress Update - Low-Resolution Face Recognition
+
+Respected Sir,
+Apologies for the delayed update, because of the ongoing minors.
+
+MOM:
+
+We discussed:
+1. Discussed about the grad cam visualisation with anoop sir.
+2. Explained the next steps in the vlm finetuning following the same approach as BMVC submission by abhinav.
+3. Vehicle Segmentation NUmbers by Abhinav on a foregin dataset.
+
+Progress Since Then
+
+We ran a zero shot experiment to test whether giving the model zoomed-in crops of facial regions (eyes, nose, lips, etc.) helps it rank face identities better, compared to just showing it the full image.
+
+Setup: Using Qwen3-VL, we had the model rank a gallery of 20 identities against 60 test faces (from TinyFace and DLORD), under three conditions:
+- Global image only
+- Face crop only
+- Face crop plus 7 region crops (eyes, nose, lips, chin, forehead, cheeks), generated using SAM3 (Same as BMVC)
+
+Results (Rank-1 / Rank-5 accuracy):
+- Global only: 33.3% / 61.7%
+- Face crop only: 25.0% / 41.7% (Dips because of tighter crops resulting in loss of some face pixels)
+- Face + region crops: 38.3% / 68.3%
+
+Adding region crops clearly helps, while a face crop alone actually hurts performance. This supports the idea that grounding the model's attention in specific facial regions is a promising direction.
+Action Points
+1. Generate the 7 region crops (face, eyes, nose, lips, chin, forehead, cheeks) for our full dataset using SAM3.
+2. Train the model to reason using these grounded crops, likely through a reinforcement-learning style approach.(GRPO as in many visual grounding literatures)
+3. Verify the model is actually attending to the right regions, using Grad-CAM as a check.
+4. Build a proper training dataset for the face-ranking task itself.
+5. Fine-tune on a small in-house split and evaluate on held-out data.
+6. Throughout, make sure all region information comes from a verified source (SAM3) rather than the model guessing its own regions.
+
+Literatures Read for visual grouding methods : 
+
+Regards
+
+❯ read md files for progress till now and also give updates on the code running in background . dont go through code files again just     
+  read md files for objective summary . then i want u to give numbers on the process running in background -> prepare for a new run in    
+  which only top 10 fr rankings are reranked by a vlm -> for objective C instead of chunking images into pass such that 5 passes are      
+  required for 1 reranking ,try to do it in a single pass (this was previously done due to OOM issue ,check whether this machine faces    
+  the same )->change prompt to vlm such that it is forced to always rerank it cant choose nota ;instead of previously giving only best    
+  prediction ask it to rank such that we get rank1 rank5 both for top 10  -> point to all the code files that will be used / are being    
+  used for this run for me to verify -> after my confirmation kill the current process and run the new settings -> make a list of these   
+  new instructions and check them off one by one 
+  
+  Air@26498
+  
+  ❯ read the claude.md for current progress and settings to follow . now u have 3 tasks : 1. pick up run4 and run5 info and weights
+  from yash's folder on ee3230385 ,it will be in the share folder ,evaluate it using the same conditions as run1 and run2 evaluation
+  ,ie the hybrid prompt. first verify the training conditions he used ,ie image res ,prompt and match it with run1 and run2 ,if they
+  match proceed with stage3 eval else if any discrepency(aside from data size increased) ask from me . make a table at the end like
+  before with base model eval on stage3 setting ,run1 2 4,5 numbers . 2. make a different stage3 protocol folder ,call it
+  stage3_abhinav_protocol , in that use the same prompt yash used during training ,and same settings ,and pick rank1 from vlm ,and
+  rest of the galleries keep in order of what FR produced as output . ie if fr ranked 2 , 3,4,5 ,1 and vlm gives best match as 3 ,
+  the order shld be 3 ,2,4,5,1 ,ie vlm output at first followed by fr rankings . this will boost rank5 numbers and we will only be
+  using vlm as an expert over FR . do this eval for all the models ,run1 2 4 5 and base on both datasets and produce similar table as
+  1 . 3. we are investigating why dlord numbers are lower than tinyface for base model ,for that we found 2 reasons :1. domain gap
+  btw tinyface and dlord ,tinyface can reach 60+ rank1 just on the basis of a color histogram model . and tinyface has 1.93x true
+  gallery ids in top10 .
+  
+  
+  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ read the claude.md for current progress and settings to follow . now u have 3 tasks : 1. pick up run4 and run5 info and weights
+  from yash's folder on ee3230385 ,it will be in the share folder ,evaluate it using the same conditions as run1 and run2 evaluation
+  ,ie the hybrid prompt. first verify the training conditions he used ,ie image res ,prompt and match it with run1 and run2 ,if they
+  match proceed with stage3 eval else if any discrepency(aside from data size increased) ask from me . make a table at the end like
+  before with base model eval on stage3 setting ,run1 2 4,5 numbers . 2. make a different stage3 protocol folder ,call it
+  stage3_abhinav_protocol , in that use the same prompt yash used during training ,and same settings ,and pick rank1 from vlm ,and
+  rest of the galleries keep in order of what FR produced as output . ie if fr ranked 2 , 3,4,5 ,1 and vlm gives best match as 3 ,
+  the order shld be 3 ,2,4,5,1 ,ie vlm output at first followed by fr rankings . this will boost rank5 numbers and we will only be
+  using vlm as an expert over FR . do this eval for all the models ,run1 2 4 5 and base on both datasets and produce similar table as
+  1 . 3. we are investigating why dlord numbers are lower than tinyface for base model ,for that we found 2 reasons :1. domain gap
+  btw tinyface and dlord ,tinyface can reach 60+ rank1 just on the basis of a color histogram model . and tinyface has 1.93x true
+  gallery ids in top10 . i want u to run eval for base model on a new sampling protocol for dlord. keep probe as it is ,but for
+  gallery sample 2 images for 1 id instead of just 1 ,use fr over the new protocol and get top10 ,and use vlm over the new top10 and
+  generate numbers according to stage3 eval . for any logical decision ask me ,ur job is to run template code only . for runs follow
+  this to save time: Also evaluation might be taking time cuz ur serializing the tokenization and output right?Input tokenization tu
+  cpu pe alag se queue krke gpu time pe eval kre bas to queue time pe kat krskta aur cpu workers zyada request krskta shayad . verify
+  whether we followed this before or not . make a planner with 3 tasks and do them in an organized way
+───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+this is the g0 on run1 dataset results ,not very promising . shld we continue with the above pipeline and experimentation u suggested? I had a different plan in mind 
+since simple finetuning gave good results ,i was thinking of doing 3 stage finetuning : 1. 1:N matching on high res data(webface12m for example) 2. randomly sampled negatives finetuning on our low res target datasets ie tinyface dlord and qmul 3. hard negative mining ft . then the final model we get will be grpo style trained to visually ground on face regions . suggest and draft this experimentation properly . recommend exact number of stages ,number of epochs,dataset size in each stage to be trained ,and argue which method would be better . the grpo will use sam3 crops ,but i dont see any scope of using it with simple prompt based training . evaluate both the ideas critically ,and impartially 
+
+
+❯ 1. progress update ,how is the control exp to check whether the model learnt a template attention or is actually focusing on keypoints going? explain the exp settings then results 2. show me ,with 5 examples of each ,the training masks in k0 for each dataset and each condition ,ie failing sam3 ,geometric ,or fallback to none ,their ratios ,in detail 3. point to me the loss function py file ,since that was the main change in K0 exp ,also show me the attention targets generation py file 4. show me more test examples of attention shifting ,point to all ,where they reside so i can scroll through it myself ,for dlord and tinyface test set both 5. progress update on full test set GR1 exp
+
+❯ look for all work on parts matching training of vlm done in this directory    
+  ,make an md file of exp settings and results and transfer it to share folder  
+  ee1230973    
+  
+  
+  Sir, I wanted to discuss the authorship order and contributions before we finalize the CVPR submission.
+ I took the initial grounding problem forward, implemented the reranker and conducted the experiments that gave us the first meaningful results. The subsequent attention analysis and grounding work have also been primarily mine.
+Yash did conduct some initial experiments and is currently helping with the manuscript, although much of the experimental work didn't contribute to the final results. Abhinav was involved in meetings and provided some suggestions, but I don't think those suggestions materially contributed to the final methodology.
+based on this how shld I submit the list of authors? shld we have a meeting on this ? 
+
+explain the formulation of POMDP in detail to me
+also the Dec POMDP then . in POMDP why is it O(o|s',a) and not s? s' means next state right so how can it be conditioned on that ? for my current knowledge base refer to the self directed assignment help last instance ,for assignment 2 chat
+explain actor critic network . i vaguely remember reinforce over baseline so build from there by stating that loss function ,its gradient and all 

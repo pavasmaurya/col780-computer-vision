@@ -1,0 +1,171 @@
+srun --gres=gpu:1 --time=00:30:00 --mem=8G --pty bash
+
+790772.pbshpc
+
+
+python validation_lq/validate_tinyface_iqa.py \
+    --data_root ~/scratch/data \
+    --gpu 0 \
+    --batch_size 512 \
+    --model_load_path ~/scratch/code/PETALface/output_tinyface_petalface_fixed/model.pt \
+    --model_type swin_256new_iqa \
+    --use_lora \
+    --lora_rank 8 \
+    --lora_scale 1 \
+    --iqa brisque \
+    --threshold 50.0 \
+    --use_flip_test True \
+    --fusion_method pre_norm_vector_add \
+    --image_size 120
+ 
+    
+aligned_img=cv2.resize(aligned_img,(112,112))
+
+
+NCCL_P2P_DISABLE=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+torchrun --nproc_per_node=8 --master_port=29190 train_iqa.py \
+  --network swin_256new_iqa \
+  --head partial_fc \
+  --output output_tinyface_petalface \
+  --margin_list 1.0,0.0,0.4 \
+  --batch-size 8 \
+  --optimizer adamw \
+  --weight_decay 0.1 \
+  --rec ~/scratch/data/cis/home/knaraya4/data/tinyface_aligned_112 \
+  --num_classes 2570 \
+  --num_image 7804 \
+  --num_epoch 40 \
+  --lr 0.0005 \
+  --fp16 \
+  --warmup_epoch 2 \
+  --image_size 120 \
+  --use_lora \
+  --lora_rank 8 \
+  --iqa brisque \
+  --threshold 63 \
+  --seed 19 \
+  --verbose 999999 \
+  --load_pretrained weights/swin_arcface_webface12m \
+  --save_all_states True
+  
+  
+  i now want to scp all the py files,pbs files ,histories folder with per epoch metrics,plots folder and weights folder with all the trained model weights to my device for both part a and part b
+
+since the weights are large,i would like to store them all in a zip file and then scp to my device and later upload to google drive as asked by assignment 
+
+
+# Navigate to the main assignment directory
+cd ~/deep_learning/Assignment1
+
+# Create a zip file containing ONLY the requested files from both parts
+zip -r A1_Final_Data.zip \
+  part_a/*.py part_a/*.pbs part_a/histories/ part_a/plots/ part_a/weights/ part_a/results/ \
+  part_b/*.py part_b/*.pbs part_b/histories/ part_b/plots/ part_b/weights/
+  
+  
+  
+  
+  
+  
+Submission Guidelines 
+To ensure your submission is compatible 
+with our automated evaluation system, you must strictly follow the 
+requirements below. Failure to follow these instructions may result in a
+ score of zero for the automated part. 
+1. Project File Structure 
+Your
+ submission must be a single zip file named EntryNumber_A1_Part1.zip. 
+Unzipping it should produce a directory named EntryNumber_A1_Part1 (e.g.
+ 2022AIZ8170_A1_Part1) 
+Your folder must include: 
+· prediction.py: The mandatory script used by our autograder to generate predictions. 
+· training.py: The mandatory script to train any of the 7 models. 
+· report.pdf: Your concise report containing all required plots, statistics, Grad-CAM analysis, and architecture descriptions. 
+· All source code: Include all necessary .py files required to run prediction.py. 
+2. The prediction.py Script 
+You
+ must implement a script named prediction.py that takes the following 
+command-line arguments to generate and save a CSV of predictions. 
+Usage: 
+python prediction.py --model_path <path/to/model.pth>\ 
+--norm_type <type> \ 
+--data_path <path/to/test_data> \ 
+--save_dir <path/to/save_directory> 
+Arguments: 
+1. --model_path: Path to the .pth file containing the trained weights. 
+2. --norm_type: The normalization variant used (e.g., NN, BN, IN, BIN, LN, GN, or Baseline). 
+3. --data_path: Path to the directory containing the test dataset. 
+4. --save_dir: The directory where the predictions.csv file should be created. 
+ 
+ 
+Requirements for prediction.py: 
+· The script must correctly initialize the model architecture and load the weights from model_path. 
+· It must perform inference on all images in data_path. 
+· It must save a file named predictions.csv inside save_dir. 
+· CSV Format: The predictions.csv must contain two columns: image_name and predicted_label. 
+ 
+3. The training.py Script 
+You must implement a script named training.py that trains your model and saves the resulting .pth file. 
+Usage: 
+python training.py --train_path <path/to/train_data> \ 
+--val_path <path/to/val_data> \ 
+--norm_type <type> \ 
+ --save_dir <path/to/save_directory> 
+Requirements: 
+1. Arguments: 
+· --train_path: Path to the training dataset. 
+· --val_path: Path to the validation dataset. 
+· --norm_type: The normalization variant to train. Must support: Baseline, NN, BN, IN, BIN, LN, GN. 
+· --save_dir: Directory where the resulting model (e.g., BN.pth) should be saved. 
+2. Requirements: 
+· The script must correctly initialize the ResNet-18 architecture based on the provided norm_type. 
+·
+ For the Baseline case, it must use the PyTorch built-in nn.BatchNorm2d.
+ For all other cases, it must use your custom implementations. 
+· 
+All training hyper-parameters (Batch Size 128, SGD 0.9, Weight Decay 
+1e-4, etc.) must be hardcoded according to your final configuration. 
+· The model must be saved as <save_dir>/<norm_type>.pth upon completion. 
+ 
+4. Model Checkpoints (Google Form) 
+We require your trained model weights for verification. 
+1. Save all 7 models (Baseline.pth, NN.pth, BN.pth, IN.pth, BIN.pth, LN.pth, GN.pth). 
+2. Upload these to a Google Drive folder. 
+3.
+ Set the folder sharing to "Anyone with the link can view." 4. Submit 
+your link via this Google Form: https://forms.gle/6mNTVkSWyoxgGJ1r7  
+issue:new submission guidelines issued after i submitted,deadline passed . i will resubmit corrected code now through mail
+task: give the new py scripts in accordance with the format they requested;dont add any comments ;ask for the relevant py files which will be called by these scripts for me to upload as i have changed variable names 
+we will do this for both part a and part b
+
+
+
+#!/bin/bash
+
+# Define common arguments to keep the commands clean
+IMG_DIR="./A3_Dataset"
+TRAIN_CSV="./A3_Dataset/train.csv"
+VAL_CSV="./A3_Dataset/validation.csv"
+COMMON_ARGS="--img_dir $IMG_DIR --train_csv $TRAIN_CSV --val_csv $VAL_CSV --epochs 10 --batch_size 32"
+
+# Array of tasks
+TASKS=("1.1" "1.2" "2.1" "2.2")
+LOSSES=("CE" "Focal")
+
+echo "Starting all 8 training jobs..."
+
+for task in "${TASKS[@]}"; do
+    for loss in "${LOSSES[@]}"; do
+        echo "======================================================"
+        echo "Running Task $task with $loss Loss"
+        echo "======================================================"
+        
+        # Execute the python script
+        python main.py --task $task --loss $loss $COMMON_ARGS
+        
+        echo "Completed Task $task with $loss Loss."
+        echo ""
+    done
+done
+
+echo "All 8 models have finished training!"
